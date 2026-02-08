@@ -1,0 +1,531 @@
+/**
+ * COSMIC WATCH - BACKEND SERVER
+ * 
+ * Required dependencies:
+ * npm install express cors axios jsonwebtoken bcryptjs ws
+ * 
+ * Environment Variables:
+ * - NASA_API_KEY: Your NASA API Key (get from api.nasa.gov)
+ * - JWT_SECRET: Secret key for signing tokens
+ * - PORT: Server port (default: 3000)
+ */
+
+const express = require('express');
+const cors = require('cors');
+const axios = require('axios');
+const jwt = require('jsonwebtoken');
+const bcrypt = require('bcryptjs');
+const WebSocket = require('ws');
+const http = require('http');
+const path = require('path');
+
+// ==================== CONFIGURATION ====================
+
+const app = express();
+const server = http.createServer(app);
+const wss = new WebSocket.Server({ server });
+
+const PORT = process.env.PORT || 3000;
+const NASA_API_KEY = process.env.NASA_API_KEY || 'DEMO_KEY';
+const JWT_SECRET = process.env.JWT_SECRET || 'cosmic-watch-secret-key-2024';
+const NASA_API_BASE = 'https://api.nasa.gov/neo/rest/v1';
+
+// ==================== MIDDLEWARE ====================
+
+app.use(cors());
+app.use(express.json());
+app.use(express.static('public')); // Serve your HTML frontend
+
+// Authentication Middleware
+const authenticateToken = (req, res, next) => {
+    const authHeader = req.headers['authorization'];
+    const token = authHeader && authHeader.split(' ')[1];
+    
+    if (!token) {
+        return res.status(401).json({ error: 'Access token required' });
+    }
+    
+    jwt.verify(token, JWT_SECRET, (err, user) => {
+        if (err) return res.status(403).json({ error: 'Invalid token' });
+        req.user = user;
+        next();
+    });
+};
+
+// ==================== IN-MEMORY DATABASE ====================
+// (Replace with MongoDB/PostgreSQL for production)
+
+const db = {
+    users: [
+        // Demo user: operator / cosmic2024
+        {
+            id: '1',
+            email: 'operator',
+            password: '$2a$10$YourHashedPasswordHere', // bcrypt hash of 'cosmic2024'
+            name: 'Operator',
+            createdAt: new Date()
+        }
+    ],
+    watchlists: {}, // userId -> [asteroidIds]
+    chatHistory: [],
+    alertConfigs: {} // userId -> config
+};
+
+// Initialize demo user password (in production, use proper hashing)
+(async () => {
+    const hashedPassword = await bcrypt.hash('cosmic2024', 10);
+    db.users[0].password = hashedPassword;
+})();
+
+// ==================== AUTHENTICATION ROUTES ====================
+
+// POST /api/auth/login
+app.post('/api/auth/login', async (req, res) => {
+    try {
+        const { email, password } = req.body;
+        
+        const user = db.users.find(u => u.email === email);
+        if (!user) {
+            return res.status(401).json({ error: 'Invalid credentials' });
+        }
+        
+        const validPassword = await bcrypt.compare(password, user.password);
+        if (!validPassword) {
+            return res.status(401).json({ error: 'Invalid credentials' });
+        }
+        
+        const token = jwt.sign(
+            { userId: user.id, email: user.email, name: user.name },
+            JWT_SECRET,
+            { expiresIn: '24h' }
+        );
+        
+        res.json({
+            token,
+            user: {
+                id: user.id,
+                email: user.email,
+                name: user.name
+            }
+        });
+    } catch (error) {
+        res.status(500).json({ error: 'Login failed' });
+    }
+});
+
+// POST /api/auth/register
+app.post('/api/auth/register', async (req, res) => {
+    try {
+        const { email, password, name } = req.body;
+        
+        if (db.users.find(u => u.email === email)) {
+            return res.status(400).json({ error: 'User already exists' });
+        }
+        
+        const hashedPassword = await bcrypt.hash(password, 10);
+        const newUser = {
+            id: Date.now().toString(),
+            email,
+            password: hashedPassword,
+            name: name || email.split('@')[0],
+            createdAt: new Date()
+        };
+        
+        db.users.push(newUser);
+        
+        const token = jwt.sign(
+            { userId: newUser.id, email: newUser.email, name: newUser.name },
+            JWT_SECRET,
+            { expiresIn: '24h' }
+        );
+        
+        res.status(201).json({
+            token,
+            user: {
+                id: newUser.id,
+                email: newUser.email,
+                name: newUser.name
+            }
+        });
+    } catch (error) {
+        res.status(500).json({ error: 'Registration failed' });
+    }
+});
+
+// GET /api/auth/me (Get current user)
+app.get('/api/auth/me', authenticateToken, (req, res) => {
+    const user = db.users.find(u => u.id === req.user.userId);
+    if (!user) return res.status(404).json({ error: 'User not found' });
+    
+    res.json({
+        id: user.id,
+        email: user.email,
+        name: user.name
+    });
+});
+
+// ==================== NASA DATA ROUTES ====================
+
+// GET /api/asteroids/feed (Get asteroid feed for date range)
+app.get('/api/asteroids/feed', async (req, res) => {
+    try {
+        const { start_date, end_date } = req.query;
+        
+        // Default to today + 7 days if no dates provided
+        const today = new Date().toISOString().split('T')[0];
+        const nextWeek = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+        
+        const start = start_date || today;
+        const end = end_date || nextWeek;
+        
+        const response = await axios.get(`${NASA_API_BASE}/feed`, {
+            params: {
+                start_date: start,
+                end_date: end,
+                api_key: NASA_API_KEY
+            },
+            timeout: 10000
+        });
+        
+        // Process and enhance data
+        const processed = [];
+        Object.keys(response.data.near_earth_objects).forEach(date => {
+            response.data.near_earth_objects[date].forEach(neo => {
+                processed.push({
+                    ...neo,
+                    approach_date: date,
+                    risk_score: calculateRiskScore(neo)
+                });
+            });
+        });
+        
+        // Sort by date
+        processed.sort((a, b) => new Date(a.approach_date) - new Date(b.approach_date));
+        
+        res.json({
+            element_count: response.data.element_count,
+            asteroids: processed,
+            generated_at: new Date().toISOString()
+        });
+    } catch (error) {
+        console.error('NASA API Error:', error.message);
+        
+        // Return fallback data if NASA API fails
+        res.json({
+            element_count: 2,
+            asteroids: getFallbackAsteroids(),
+            generated_at: new Date().toISOString(),
+            fallback: true
+        });
+    }
+});
+
+// GET /api/asteroids/:id (Get specific asteroid details)
+app.get('/api/asteroids/:id', async (req, res) => {
+    try {
+        const { id } = req.params;
+        
+        const response = await axios.get(`${NASA_API_BASE}/neo/${id}`, {
+            params: { api_key: NASA_API_KEY },
+            timeout: 10000
+        });
+        
+        res.json(response.data);
+    } catch (error) {
+        res.status(500).json({ error: 'Failed to fetch asteroid details' });
+    }
+});
+
+// GET /api/asteroids/search (Search asteroids by name)
+app.get('/api/asteroids/search', async (req, res) => {
+    try {
+        const { query } = req.query;
+        
+        const response = await axios.get(`${NASA_API_BASE}/neo/browse`, {
+            params: {
+                api_key: NASA_API_KEY,
+                page: 0,
+                size: 20
+            },
+            timeout: 10000
+        });
+        
+        // Filter by name if query provided
+        let results = response.data.near_earth_objects || [];
+        if (query) {
+            results = results.filter(neo => 
+                neo.name.toLowerCase().includes(query.toLowerCase())
+            );
+        }
+        
+        res.json({
+            count: results.length,
+            asteroids: results
+        });
+    } catch (error) {
+        res.status(500).json({ error: 'Search failed' });
+    }
+});
+
+// ==================== WATCHLIST ROUTES ====================
+
+// GET /api/watchlist (Get user's watchlist)
+app.get('/api/watchlist', authenticateToken, (req, res) => {
+    const userId = req.user.userId;
+    const watchlist = db.watchlists[userId] || [];
+    res.json({ watchlist });
+});
+
+// POST /api/watchlist (Add to watchlist)
+app.post('/api/watchlist', authenticateToken, (req, res) => {
+    const userId = req.user.userId;
+    const { asteroidId } = req.body;
+    
+    if (!db.watchlists[userId]) {
+        db.watchlists[userId] = [];
+    }
+    
+    if (!db.watchlists[userId].includes(asteroidId)) {
+        db.watchlists[userId].push(asteroidId);
+    }
+    
+    res.json({ 
+        success: true, 
+        watchlist: db.watchlists[userId] 
+    });
+});
+
+// DELETE /api/watchlist/:id (Remove from watchlist)
+app.delete('/api/watchlist/:id', authenticateToken, (req, res) => {
+    const userId = req.user.userId;
+    const asteroidId = req.params.id;
+    
+    if (db.watchlists[userId]) {
+        db.watchlists[userId] = db.watchlists[userId].filter(id => id !== asteroidId);
+    }
+    
+    res.json({ 
+        success: true, 
+        watchlist: db.watchlists[userId] || [] 
+    });
+});
+
+// ==================== ALERT CONFIGURATION ====================
+
+// GET /api/alerts/config (Get alert configuration)
+app.get('/api/alerts/config', authenticateToken, (req, res) => {
+    const userId = req.user.userId;
+    const config = db.alertConfigs[userId] || {
+        distanceThreshold: 10,
+        sizeThreshold: 100,
+        hazardOnly: false,
+        notifications: {
+            dashboard: true,
+            email: false,
+            push: false
+        }
+    };
+    res.json(config);
+});
+
+// POST /api/alerts/config (Save alert configuration)
+app.post('/api/alerts/config', authenticateToken, (req, res) => {
+    const userId = req.user.userId;
+    db.alertConfigs[userId] = req.body;
+    res.json({ success: true, config: db.alertConfigs[userId] });
+});
+
+// GET /api/alerts/history (Get alert history)
+app.get('/api/alerts/history', authenticateToken, (req, res) => {
+    // In production, this would query a database for past alerts
+    res.json({
+        alerts: [
+            {
+                id: 'alert_1',
+                asteroidName: '2024 BX1',
+                triggeredAt: new Date(Date.now() - 86400000).toISOString(),
+                reason: 'Within 2.5 LD',
+                severity: 'high'
+            }
+        ]
+    });
+});
+
+// ==================== WEBSOCKET CHAT ====================
+
+// Store connected clients
+const clients = new Map();
+
+wss.on('connection', (ws, req) => {
+    const clientId = Date.now();
+    clients.set(clientId, { ws, user: null });
+    
+    console.log(`New client connected: ${clientId}`);
+    
+    // Send chat history to new client
+    ws.send(JSON.stringify({
+        type: 'history',
+        messages: db.chatHistory.slice(-50)
+    }));
+    
+    // Broadcast user count
+    broadcastUserCount();
+    
+    ws.on('message', (message) => {
+        try {
+            const data = JSON.parse(message);
+            
+            if (data.type === 'auth') {
+                // Associate WebSocket with user
+                try {
+                    const decoded = jwt.verify(data.token, JWT_SECRET);
+                    clients.get(clientId).user = decoded;
+                    
+                    ws.send(JSON.stringify({
+                        type: 'system',
+                        message: `Welcome, ${decoded.name}!`
+                    }));
+                } catch (err) {
+                    ws.send(JSON.stringify({
+                        type: 'error',
+                        message: 'Invalid authentication'
+                    }));
+                }
+            }
+            
+            if (data.type === 'message') {
+                const client = clients.get(clientId);
+                if (!client.user) {
+                    ws.send(JSON.stringify({
+                        type: 'error',
+                        message: 'Please authenticate first'
+                    }));
+                    return;
+                }
+                
+                const chatMessage = {
+                    id: Date.now().toString(),
+                    type: 'message',
+                    user: client.user.name,
+                    userId: client.user.userId,
+                    text: data.text,
+                    timestamp: new Date().toISOString()
+                };
+                
+                // Save to history
+                db.chatHistory.push(chatMessage);
+                if (db.chatHistory.length > 1000) {
+                    db.chatHistory = db.chatHistory.slice(-500);
+                }
+                
+                // Broadcast to all clients
+                broadcast(chatMessage);
+            }
+            
+            if (data.type === 'typing') {
+                const client = clients.get(clientId);
+                if (client.user) {
+                    broadcast({
+                        type: 'typing',
+                        user: client.user.name,
+                        userId: client.user.userId
+                    }, clientId); // Don't send back to sender
+                }
+            }
+            
+        } catch (error) {
+            console.error('WebSocket message error:', error);
+        }
+    });
+    
+    ws.on('close', () => {
+        clients.delete(clientId);
+        broadcastUserCount();
+        console.log(`Client disconnected: ${clientId}`);
+    });
+});
+
+function broadcast(data, excludeClientId = null) {
+    const message = JSON.stringify(data);
+    clients.forEach((client, id) => {
+        if (id !== excludeClientId && client.ws.readyState === WebSocket.OPEN) {
+            client.ws.send(message);
+        }
+    });
+}
+
+function broadcastUserCount() {
+    const count = Array.from(clients.values()).filter(c => c.user).length;
+    broadcast({
+        type: 'userCount',
+        count: count
+    });
+}
+
+// ==================== UTILITY FUNCTIONS ====================
+
+function calculateRiskScore(neo) {
+    let score = 0;
+    const distance = parseFloat(neo.close_approach_data[0]?.miss_distance?.lunar || 100);
+    const diameter = (neo.estimated_diameter?.meters?.estimated_diameter_max + 
+                     neo.estimated_diameter?.meters?.estimated_diameter_min) / 2 || 0;
+    const velocity = parseFloat(neo.close_approach_data[0]?.relative_velocity?.kilometers_per_second || 0);
+    
+    // Distance scoring
+    if (distance < 1) score += 40;
+    else if (distance < 5) score += 30;
+    else if (distance < 10) score += 20;
+    else score += 10;
+    
+    // Size scoring
+    if (diameter > 1000) score += 30;
+    else if (diameter > 500) score += 20;
+    else if (diameter > 100) score += 10;
+    
+    // Velocity scoring
+    if (velocity > 20) score += 20;
+    else if (velocity > 10) score += 10;
+    
+    // Hazard bonus
+    if (neo.is_potentially_hazardous_asteroid) score += 10;
+    
+    return Math.min(score, 100);
+}
+
+function getFallbackAsteroids() {
+    return [
+        {
+            name: "2024 BX1",
+            neo_reference_id: "5443299",
+            approach_date: new Date().toISOString().split('T')[0],
+            estimated_diameter: { 
+                meters: { estimated_diameter_min: 50, estimated_diameter_max: 120 } 
+            },
+            is_potentially_hazardous_asteroid: true,
+            close_approach_data: [{
+                miss_distance: { lunar: "2.5", kilometers: "960000" },
+                relative_velocity: { kilometers_per_second: "15.5" },
+                close_approach_date: new Date().toISOString().split('T')[0]
+            }],
+            risk_score: 75,
+            nasa_jpl_url: "https://ssd.jpl.nasa.gov/tools/sbdb_lookup.html#/?sstr=5443299"
+        },
+        {
+            name: "2023 QC5",
+            neo_reference_id: "5432101",
+            approach_date: new Date(Date.now() + 2 * 86400000).toISOString().split('T')[0],
+            estimated_diameter: { 
+                meters: { estimated_diameter_min: 20, estimated_diameter_max: 45 } 
+            },
+            is_potentially_hazardous_asteroid: false,
+            close_approach_data: [{
+                miss_distance: { lunar: "8.2", kilometers: "3150000" },
+                relative_velocity: { kilometers_per_second: "8.3" },
+                close_approach_date: new Date(Date.now() + 2 * 86400000).toISOString().split('T')[0]
+            }],
+            risk_score: 25,
+            nasa_jpl_url: "https://ssd.jpl.nasa.gov/tools/sbdb_lookup.html#/?sstr=5432101"
+        }
+    ];
+}
+
